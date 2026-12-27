@@ -1,0 +1,38 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: otel-demo
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  sources:
+    - repoURL: https://open-telemetry.github.io/opentelemetry-helm-charts
+      chart: opentelemetry-demo
+      targetRevision: 0.43.1
+      helm:
+        releaseName: otel-demo
+        valueFiles:
+          - $values/k8s/otel-demo/values.yaml
+    - repoURL: https://github.com/onyinyeilechukwu-prog/opentelemetry-aws-kubernetes.git
+      targetRevision: main
+      ref: values
+    - repoURL: https://github.com/onyinyeilechukwu-prog/opentelemetry-aws-kubernetes.git
+      targetRevision: main
+      path: k8s/otel-demo/manifests
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: otel-demo
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 5m

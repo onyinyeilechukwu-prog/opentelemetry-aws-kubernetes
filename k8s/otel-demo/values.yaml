@@ -1,0 +1,24 @@
+default:
+  image:
+    repository: 376541704366.dkr.ecr.us-east-1.amazonaws.com/otel-demo
+    tag: "31e5791527ed"
+
+components:
+  accounting:
+    enabled: false
+  fraud-detection:
+    enabled: false
+  kafka:
+    enabled: false
+  agent:
+    enabled: false
+  chatbot:
+    enabled: false
+  mcp:
+    enabled: false
+
+  checkout:
+    initContainers: []
+    envOverrides:
+      - name: KAFKA_ADDR
+        value: ""
