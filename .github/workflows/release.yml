@@ -1,0 +1,199 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  COMPOSE_FILES: --env-file .env --env-file .env.override -f compose.yaml -f compose.observability.yaml -f compose.extras.yaml
+  VALUES_FILE: k8s/otel-demo/values.yaml
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      current: ${{ steps.plan.outputs.current }}
+      build: ${{ steps.plan.outputs.build }}
+      retag: ${{ steps.plan.outputs.retag }}
+      infra: ${{ steps.plan.outputs.infra }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Decide what to build, re-tag and apply
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          tag="${GITHUB_SHA::12}"
+          current=$(grep -m1 -E '^    tag: ' "$VALUES_FILE" | cut -d'"' -f2)
+
+          if [ "$EVENT" = "push" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            changed=$(git diff --name-only "$BEFORE" HEAD)
+          else
+            changed=""
+          fi
+
+          all=$(docker compose $COMPOSE_FILES config --format json \
+            | jq -r '.services | to_entries[] | select(.value.build) | "\(.key) \(.value.build.dockerfile)"')
+          build=$(echo "$all" | while read -r svc dockerfile; do
+            dir=$(echo "$dockerfile" | cut -d/ -f2,3)
+            if [ -n "$changed" ] && echo "$changed" | grep -q "^$dir/"; then echo "$svc"; fi
+          done | jq -R . | jq -sc 'map(select(. != ""))')
+          retag=$(echo "$all" | awk '{print $1}' | jq -R . | jq -sc --argjson b "$build" '. - $b')
+
+          infra=false
+          if [ "$EVENT" = "workflow_dispatch" ] || echo "$changed" | grep -q "^aws/eks/"; then
+            infra=true
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "current=$current"
+            echo "build=$build"
+            echo "retag=$retag"
+            echo "infra=$infra"
+          } >> "$GITHUB_OUTPUT"
+          echo "New tag: $tag | current tag: $current | build: $build | re-tag: $retag | infra: $infra"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.prepare.outputs.build) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.IMAGE_PUSH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+        id: ecr
+      - name: Build
+        env:
+          IMAGE_NAME: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}
+          DEMO_VERSION: ${{ needs.prepare.outputs.tag }}
+          SERVICE: ${{ matrix.service }}
+        run: docker compose $COMPOSE_FILES build "$SERVICE"
+      - name: Report HIGH and CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ needs.prepare.outputs.tag }}-${{ matrix.service }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+      - name: Stop on fixable CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ needs.prepare.outputs.tag }}-${{ matrix.service }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Push
+        env:
+          IMAGE_NAME: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}
+          DEMO_VERSION: ${{ needs.prepare.outputs.tag }}
+          SERVICE: ${{ matrix.service }}
+        run: docker compose $COMPOSE_FILES push "$SERVICE"
+
+  retag:
+    needs: prepare
+    if: needs.prepare.outputs.build != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.IMAGE_PUSH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Give unchanged images the new tag
+        env:
+          REPO: ${{ vars.ECR_REPOSITORY }}
+          CURRENT: ${{ needs.prepare.outputs.current }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SERVICES: ${{ needs.prepare.outputs.retag }}
+        run: |
+          for svc in $(echo "$SERVICES" | jq -r '.[]'); do
+            image=$(aws ecr batch-get-image --repository-name "$REPO" --image-ids imageTag="$CURRENT-$svc" \
+              --query 'images[0].[imageManifest,imageManifestMediaType]' --output json)
+            manifest=$(echo "$image" | jq -r '.[0]')
+            media=$(echo "$image" | jq -r '.[1]')
+            if ! out=$(aws ecr put-image --repository-name "$REPO" --image-tag "$TAG-$svc" \
+                --image-manifest "$manifest" --image-manifest-media-type "$media" 2>&1); then
+              echo "$out" | grep -q ImageAlreadyExistsException || { echo "$out"; exit 1; }
+            fi
+            echo "Re-tagged $svc"
+          done
+
+  infra:
+    needs: prepare
+    if: needs.prepare.outputs.infra == 'true'
+    runs-on: ubuntu-latest
+    environment: infra
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: aws/eks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.1
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.TF_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Init
+        run: terraform init -input=false
+      - name: Apply
+        env:
+          TF_VAR_admin_cidr: ${{ secrets.ADMIN_CIDR }}
+        run: terraform apply -input=false -auto-approve -lock-timeout=5m
+
+  tag-pr:
+    needs: [prepare, build, retag]
+    if: needs.prepare.outputs.build != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.PR_TOKEN }}
+      - name: Open a pull request with the new image tag
+        env:
+          GH_TOKEN: ${{ secrets.PR_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CURRENT: ${{ needs.prepare.outputs.current }}
+          BUILT: ${{ needs.prepare.outputs.build }}
+        run: |
+          branch="release/$TAG"
+          sed -i -E "0,/^    tag: \".*\"/s//    tag: \"$TAG\"/" "$VALUES_FILE"
+          git diff --stat
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "Deploy images $TAG"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" \
+            --title "Deploy images $TAG" \
+            --body "Changes the image tag in \`$VALUES_FILE\` from \`$CURRENT\` to \`$TAG\`. Rebuilt: \`$BUILT\`. Merging this pull request lets Argo CD deploy it."
